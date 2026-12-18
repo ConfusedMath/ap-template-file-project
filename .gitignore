@@ -1,0 +1,59 @@
+# Secrets & local credentials
+.streamlit/secrets.toml
+.streamlit/secrets.toml.example
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python bytecode, caches & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Testing, linting & type-checking caches
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual & conda environments
+.venv/
+venv/
+env/
+.conda/
+
+# Sensitive business data & exported Excel copies (stored in Supabase)
+AP - Template.xlsm
+PM Vendor Number List.xlsx
+AP_Invoice_*.xlsm
+*.pdf
+
+# Excel temporary lock files
+~$*.xlsx
+~$*.xlsm
+~$*.xls
+
+# Local scratch & assistant directories
+burner.py
+.agents/
+.claude/
+tests/
+
+# Editor & OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+._*
+Thumbs.db
+
+# Logs & temporary files
+*.log
+*.tmp
