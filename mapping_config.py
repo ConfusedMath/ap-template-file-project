@@ -224,11 +224,11 @@ FIELD_MAPPINGS: tuple[FieldMapping, ...] = (
         column="V",
         start_row=DATA_START_ROW,
         data_type="int",
-        required=True,
+        required=False,
         max_length=10,
         scope="both",
         ui_group="core",
-        notes="Required numeric G/L account code (max 10 digits).",
+        notes="Optional numeric G/L account code (max 10 digits).",
     ),
     FieldMapping(
         field_name="job_no",
@@ -240,8 +240,8 @@ FIELD_MAPPINGS: tuple[FieldMapping, ...] = (
         required=False,
         max_length=10,
         scope="both",
-        ui_group="optional",
-        notes="Optional Job No (PDF Purchase Order maps to PO/Sub No instead).",
+        ui_group="core",
+        notes="Copied from PDF Purchase Order (PO No).",
     ),
     # --- Additional optional template columns ---
     FieldMapping(
@@ -361,7 +361,8 @@ FIELD_MAPPINGS: tuple[FieldMapping, ...] = (
         data_type="int",
         max_length=8,
         scope="both",
-        ui_group="optional",
+        ui_group="core",
+        notes="Auto-derived from PO No prefix: C->1, R->2, O->3, S->4.",
     ),
     FieldMapping(
         field_name="div_2",
@@ -416,7 +417,8 @@ FIELD_MAPPINGS: tuple[FieldMapping, ...] = (
         data_type="string",
         max_length=10,
         scope="both",
-        ui_group="optional",
+        ui_group="core",
+        notes="Defaults to 1.",
     ),
     FieldMapping(
         field_name="cost_class_no",

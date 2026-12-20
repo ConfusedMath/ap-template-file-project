@@ -52,7 +52,9 @@ class ParsedInvoice:
     due_date: Optional[date] = None
     due_date_is_default: bool = False
     order_date: Optional[date] = None
-    po_no: str = ""  # Maps to template 'PO/Sub No' (L); SHIP TO is intentionally ignored.
+    po_no: str = ""  # Maps to both 'PO/Sub No' (L) and 'Job No' (AA); SHIP TO is intentionally ignored.
+    div_1: str = ""  # Derived from PO No prefix: C->1, R->2, O->3, S->4.
+    cost_code_no: str = "1"  # Defaults to '1'.
     terms: str = ""
     terms_no: str = ""  # Resolved due date / term date formatted as (m)m/(d)d/yyyy for template 'Terms No' (R).
     retainage_amount: Optional[float] = None
@@ -522,6 +524,14 @@ def build_invoice_description(vendor_name: str, line_items: list[LineItem]) -> s
     return vendor_name.strip()
 
 
+def derive_div_1_from_po(po_no: str) -> str:
+    """Map leading letter of PO No to Foundation Div 1 code: C->1, R->2, O->3, S->4."""
+    s = (po_no or "").strip().upper()
+    if not s:
+        return ""
+    return {"C": "1", "R": "2", "O": "3", "S": "4"}.get(s[0], "")
+
+
 def _parse_terms_days(terms: str) -> Optional[int]:
     if not terms:
         return None
@@ -590,6 +600,71 @@ def _open_pdf(source: PdfSource) -> pdfplumber.PDF:
     return pdfplumber.open(source)
 
 
+def _is_plausible_invoice_no(value: str) -> bool:
+    """Reject accidental label words; invoice numbers should have >=3 chars and a digit."""
+    if not value:
+        return False
+    token = value.strip().split()[0]
+    if len(token) < 3 or len(token) > 30:
+        return False
+    if not re.search(r"\d", token):
+        return False
+    if token.upper() in {"PAGE", "DATE", "TIME", "TERMS", "ORDER", "NUMBER", "ACCOUNT"}:
+        return False
+    return True
+
+
+def _extract_invoice_no(text: str) -> str:
+    """Extract an Invoice Number across single-line, stacked, and multi-column PDF layouts."""
+    # 1. Same-line label: value
+    same_line = _extract_after_label(
+        text,
+        (
+            r"INVOICE\s+NUMBER",
+            r"INVOICE\s+NO\.?",
+            r"INVOICE\s*#",
+            r"INV\.?\s+(?:NO\.?|NUMBER|#)",
+            r"DOCUMENT\s+(?:NO\.?|NUMBER|#)",
+            r"BILL\s+(?:NO\.?|NUMBER|#)",
+            r"REFERENCE\s*#",
+        ),
+    )
+    if _is_plausible_invoice_no(same_line):
+        return same_line.split()[0].strip()
+
+    # 2. Stacked / line-break header: INVOICE ... (0-4 lines later, non-greedy) ... No./Number <num>
+    #    Also handles a line break between 'No.' and the number itself.
+    m_stacked_no = re.search(
+        r"\bINVOICE\b(?:[^\n]*\n){1,4}?[^\n]*?\b(?:NO\.?|NUMBER)\s*[:#]?\s*(?:\n[^\n]*?)?([A-Za-z0-9][A-Za-z0-9\-/]{2,})",
+        text,
+        re.IGNORECASE,
+    )
+    if m_stacked_no and _is_plausible_invoice_no(m_stacked_no.group(1)):
+        return m_stacked_no.group(1).strip()
+
+    # 3. Stacked / line-break header: INVOICE followed directly by a 5-20 digit number (no 'No.' label)
+    m_stacked_bare = re.search(
+        r"\bINVOICE\b(?:[^\n]*\n){1,3}?[^\n]*?(?<![\d\-/])(\d{5,20})(?![\d\-/])",
+        text,
+        re.IGNORECASE,
+    )
+    if m_stacked_bare and _is_plausible_invoice_no(m_stacked_bare.group(1)):
+        return m_stacked_bare.group(1).strip()
+
+    # 4. Header-block fallback: standalone 'No. 17012138421226' (8-20 chars with digits) in first 25 lines
+    header_block = "\n".join(text.splitlines()[:25])
+    m_header_no = re.search(r"\b(?:NO\.?|NUMBER)\s*[:#]?\s*([0-9]{8,20})\b", header_block, re.IGNORECASE)
+    if m_header_no:
+        return m_header_no.group(1).strip()
+
+    # 5. Sherwin-Williams barcode / document identifier fallback (e.g. 'CW46_17012138421226')
+    m_sw = re.search(r"\bCW\d+_(\d{10,20})\b", text, re.IGNORECASE)
+    if m_sw:
+        return m_sw.group(1).strip()
+
+    return ""
+
+
 def _parse_single_invoice_text(
     text: str,
     tables: list[list[list[Optional[str]]]],
@@ -630,32 +705,7 @@ def _parse_single_invoice_text(
     if result.customer_account:
         result.customer_account = result.customer_account.split()[0].strip()
 
-    result.invoice_no = _extract_after_label(
-        text,
-        (
-            r"INVOICE\s+NUMBER",
-            r"INVOICE\s+NO\.?",
-            r"INVOICE\s*#",
-            r"INV\.?\s+(?:NO\.?|NUMBER|#)",
-            r"DOCUMENT\s+(?:NO\.?|NUMBER|#)",
-            r"BILL\s+(?:NO\.?|NUMBER|#)",
-            r"REFERENCE\s*#",
-        ),
-    )
-    if not result.invoice_no:
-        # Handle stacked headers like Sherwin-Williams:
-        #   CHARGE
-        #   INVOICE
-        #   No. 17012138421226
-        m_inv_ml = re.search(
-            r"\bINVOICE\s*\n[^\n]*?\b(?:NO\.?|NUMBER)\s*[:#]?\s*([A-Za-z0-9][A-Za-z0-9\-/]{2,})",
-            text,
-            re.IGNORECASE,
-        )
-        if m_inv_ml:
-            result.invoice_no = m_inv_ml.group(1).strip()
-    if result.invoice_no:
-        result.invoice_no = result.invoice_no.split()[0].strip()
+    result.invoice_no = _extract_invoice_no(text)
 
     # Purchase Order maps to template PO/Sub No (L); SHIP TO is intentionally ignored.
     result.po_no = _extract_after_label(
@@ -671,6 +721,8 @@ def _parse_single_invoice_text(
     )
     if result.po_no:
         result.po_no = result.po_no.split()[0].strip()
+    result.div_1 = derive_div_1_from_po(result.po_no)
+    result.cost_code_no = "1"
 
     result.terms = _extract_after_label(
         text,
@@ -878,6 +930,8 @@ def _merge_consecutive_invoices(
         ),
         order_date=first.order_date or next_page.order_date,
         po_no=first.po_no or next_page.po_no,
+        div_1=derive_div_1_from_po(first.po_no or next_page.po_no),
+        cost_code_no="1",
         terms=first.terms or next_page.terms,
         terms_no=first.terms_no or next_page.terms_no,
         retainage_amount=next_page.retainage_amount if next_page.retainage_amount is not None else first.retainage_amount,

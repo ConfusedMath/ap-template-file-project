@@ -337,3 +337,30 @@ def create_app_user_in_supabase(
             "password_hash": password_hash,
         }
     ).execute()
+
+
+def update_app_user_password_in_supabase(
+    username: str,
+    new_password_hash: str,
+    config: Optional[SupabaseConfig] = None,
+    client: Any = None,
+) -> None:
+    """Update an existing user's password hash in Supabase `app_users`."""
+    cfg = config or get_supabase_config()
+    if cfg is None:
+        raise RuntimeError("Supabase is not configured — cannot update password.")
+    sb = client if client is not None else create_supabase_client(cfg)
+    sb.table(cfg.users_table).update({"password_hash": new_password_hash}).eq("username", username.strip()).execute()
+
+
+def delete_app_user_in_supabase(
+    username: str,
+    config: Optional[SupabaseConfig] = None,
+    client: Any = None,
+) -> None:
+    """Delete a user account from Supabase `app_users`."""
+    cfg = config or get_supabase_config()
+    if cfg is None:
+        raise RuntimeError("Supabase is not configured — cannot delete account.")
+    sb = client if client is not None else create_supabase_client(cfg)
+    sb.table(cfg.users_table).delete().eq("username", username.strip()).execute()

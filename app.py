@@ -42,14 +42,16 @@ from mapping_config import (
     XLSM_MIME_TYPE,
     format_date_mdy,
 )
-from pdf_parser import ParsedInvoice, parse_invoices_pdf
+from pdf_parser import ParsedInvoice, derive_div_1_from_po, parse_invoices_pdf
 from supabase_store import (
     LoadResult,
     create_app_user_in_supabase,
+    delete_app_user_in_supabase,
     fetch_app_users_from_supabase,
     get_supabase_config,
     load_template_with_fallback,
     load_vendors_with_fallback,
+    update_app_user_password_in_supabase,
 )
 from validator import (
     BatchValidationResult,
@@ -131,6 +133,69 @@ def _verify_password(plain_password: str, stored_secret: str) -> bool:
 
 def _logout_user() -> None:
     st.session_state.pop("authenticated_user", None)
+
+
+def _render_account_popover(username: str) -> None:
+    """Compact Account popover offering Change Password and Delete Account."""
+    with st.popover("Account", width="stretch"):
+        sb_users: dict[str, str] = {}
+        try:
+            if get_supabase_config() is not None:
+                sb_users = fetch_app_users_from_supabase()
+        except Exception:
+            sb_users = {}
+
+        if username not in sb_users:
+            st.info(
+                "This account is managed in `.streamlit/secrets.toml` (not Supabase `app_users`). "
+                "Update or remove it there to change its password or delete it."
+            )
+            return
+
+        chg_tab, del_tab = st.tabs(["Change Password", "Delete Account"])
+
+        with chg_tab:
+            with st.form("change_password_form", clear_on_submit=True):
+                cur_pw = st.text_input("Current password", type="password", autocomplete="current-password")
+                new_pw = st.text_input("New password (min 6 chars)", type="password", autocomplete="new-password")
+                conf_pw = st.text_input("Confirm new password", type="password", autocomplete="new-password")
+                chg_submit = st.form_submit_button("Update Password", type="primary", width="stretch")
+
+            if chg_submit:
+                if not _verify_password(cur_pw, sb_users[username]):
+                    st.error("Current password is incorrect.")
+                elif len(new_pw) < 6:
+                    st.error("New password must be at least 6 characters long.")
+                elif new_pw != conf_pw:
+                    st.error("New passwords do not match.")
+                elif _verify_password(new_pw, sb_users[username]):
+                    st.error("New password must be different from your current password.")
+                else:
+                    try:
+                        update_app_user_password_in_supabase(username, _hash_password(new_pw))
+                        st.success("Password updated.")
+                    except Exception as exc:
+                        st.error(f"Could not update password: {exc}")
+
+        with del_tab:
+            st.warning("Deleting your account is permanent and signs you out immediately.")
+            with st.form("delete_account_form", clear_on_submit=False):
+                del_pw = st.text_input("Confirm password", type="password", autocomplete="current-password")
+                del_confirm = st.checkbox("I understand this permanently deletes my account")
+                del_submit = st.form_submit_button("Delete Account", type="primary", width="stretch")
+
+            if del_submit:
+                if not del_confirm:
+                    st.error("Check the confirmation box to delete your account.")
+                elif not _verify_password(del_pw, sb_users[username]):
+                    st.error("Password is incorrect.")
+                else:
+                    try:
+                        delete_app_user_in_supabase(username)
+                        _logout_user()
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Could not delete account: {exc}")
 
 
 def _enforce_login_portal() -> Optional[str]:
@@ -231,6 +296,7 @@ def _empty_header_state() -> dict[str, str]:
     state = {k: "" for k in _HEADER_KEYS}
     state["multi_line"] = "N"
     state["voucher_type"] = "R"
+    state["cost_code_no"] = "1"
     return state
 
 
@@ -285,8 +351,12 @@ def _build_invoice_entry(parsed: ParsedInvoice, idx: int) -> dict[str, Any]:
     hdr["invoice_no"] = getattr(parsed, "invoice_no", "")
     hdr["due_date"] = format_date_mdy(getattr(parsed, "due_date", None))
     hdr["voucher_type"] = getattr(parsed, "voucher_type", "R")
-    # PDF Purchase Order maps to PO/Sub No (L); Ship To is NOT copied.
-    hdr["po_sub_no"] = getattr(parsed, "po_no", "")
+    # PDF Purchase Order maps to both PO/Sub No (L) and Job No (AA); Div 1 derived from PO prefix.
+    po_val = getattr(parsed, "po_no", "")
+    hdr["po_sub_no"] = po_val
+    hdr["job_no"] = po_val
+    hdr["div_1"] = getattr(parsed, "div_1", "") or derive_div_1_from_po(po_val)
+    hdr["cost_code_no"] = getattr(parsed, "cost_code_no", "1") or "1"
     hdr["terms_no"] = getattr(parsed, "terms_no", "")
     retainage = getattr(parsed, "retainage_amount", None)
     hdr["retainage_amount"] = _format_num_str(retainage, 2) if retainage is not None else ""
@@ -493,6 +563,8 @@ def _sync_invoice_widgets(doc: dict[str, Any], inv: dict[str, Any]) -> Optional[
     pending_multi_line: Optional[str] = None
     changed_vendor_no: Optional[str] = None
     prev_vendor_no = str(hdr.get("vendor_no") or "")
+    prev_po_no = str(hdr.get("po_sub_no") or "")
+    po_changed = False
 
     for mapping in FIELD_MAPPINGS:
         if mapping.scope == "line_item" or mapping.field_name == "voucher_ref_id":
@@ -508,8 +580,21 @@ def _sync_invoice_widgets(doc: dict[str, Any], inv: dict[str, Any]) -> Optional[
                     hdr["vendor_no"] = new_v
                     if new_v != prev_vendor_no:
                         changed_vendor_no = new_v
+                elif mapping.field_name == "po_sub_no":
+                    new_po = str(val or "")
+                    hdr["po_sub_no"] = new_po
+                    if new_po != prev_po_no:
+                        po_changed = True
                 else:
                     hdr[mapping.field_name] = val
+
+    if po_changed:
+        new_po = str(hdr.get("po_sub_no") or "").strip()
+        hdr["job_no"] = new_po
+        hdr["div_1"] = derive_div_1_from_po(new_po)
+        for stale_field in ("job_no", "div_1"):
+            st.session_state.pop(f"{prefix}_{stale_field}_{nonce}", None)
+            st.session_state.pop(f"{prefix}_opt_{stale_field}_{nonce}", None)
 
     if pending_multi_line is not None:
         _convert_invoice_mode(inv, pending_multi_line)
@@ -772,11 +857,11 @@ def _render_header_field(
 
     if field_name == "gl_expense":
         hdr["gl_expense"] = st.text_input(
-            "* G/L Expense (digits only, max 10, required)",
+            "G/L Expense (digits only, max 10)",
             value=hdr.get("gl_expense", ""),
             placeholder="e.g. 5010",
             key=f"{prefix}_gl_expense_{nonce}",
-            help="Integer digits only (regex: ^\\d{1,10}$).",
+            help="Optional integer digits only (regex: ^\\d{1,10}$).",
         )
         return
 
@@ -786,7 +871,27 @@ def _render_header_field(
             value=hdr.get("po_sub_no", ""),
             placeholder="e.g. R26-144",
             key=f"{prefix}_po_sub_no_{nonce}",
-            help="Mapped from PDF Purchase Order (PO No). Ship To is not copied.",
+            help="Mapped from PDF Purchase Order (also copied to Job No; sets Div 1: C->1, R->2, O->3, S->4).",
+        )
+        return
+
+    if field_name == "div_1":
+        hdr["div_1"] = st.text_input(
+            "Div 1 (digits only, max 8)",
+            value=str(hdr.get("div_1", "")),
+            placeholder="1–4",
+            key=f"{prefix}_div_1_{nonce}",
+            help="Auto-set from PO No prefix: C->1, R->2, O->3, S->4.",
+        )
+        return
+
+    if field_name == "cost_code_no":
+        hdr["cost_code_no"] = st.text_input(
+            "Cost Code No (max 10 chars)",
+            value=str(hdr.get("cost_code_no", "1")),
+            placeholder="1",
+            key=f"{prefix}_cost_code_no_{nonce}",
+            help="Defaults to 1.",
         )
         return
 
@@ -808,7 +913,7 @@ def _render_header_field(
             "Job No (max 10 chars)",
             value=hdr.get("job_no", ""),
             key=f"{prefix}_job_no_{nonce}",
-            help="Optional Job No (Purchase Order maps to PO/Sub No instead).",
+            help="Copied from PDF Purchase Order (PO No).",
         )
         return
 
@@ -851,10 +956,10 @@ def _render_header_field(
 def _render_invoice_line_editor(doc_uid: str, inv: dict[str, Any], mode: str, heading: str) -> None:
     """Render Section 3 line-item editor for a single invoice when multi_line == 'Y'."""
     st.markdown(heading)
-    if mode == "Basic":
-        st.caption("Basic mode shows line items here because one or more rows need attention.")
-    else:
-        st.caption("Add, modify, or delete distribution lines below.")
+    # if mode == "Basic":
+    #     st.caption("Basic mode shows line items here because one or more rows need attention.")
+    # else:
+    #     st.caption("Add, modify, or delete distribution lines below.")
 
     prefix = f"{doc_uid}_{inv['uid']}"
     edited_df = st.data_editor(
@@ -983,6 +1088,9 @@ def _render_document_panel(
         "voucher_type",
         "gl_expense",
         "po_sub_no",
+        "job_no",
+        "div_1",
+        "cost_code_no",
         "terms_no",
         "invoice_description",
     ]
@@ -1069,6 +1177,14 @@ def _render_document_panel(
                     _render_header_field("invoice_description", doc, inv, vendors)
                 with r3c2:
                     _render_header_field("terms_no", doc, inv, vendors)
+
+                r4c1, r4c2, r4c3 = st.columns(3)
+                with r4c1:
+                    _render_header_field("job_no", doc, inv, vendors)
+                with r4c2:
+                    _render_header_field("div_1", doc, inv, vendors)
+                with r4c3:
+                    _render_header_field("cost_code_no", doc, inv, vendors)
 
                 with st.expander("Optional / Additional Columns", expanded=False):
                     opt_cols = st.columns(4)
@@ -1223,7 +1339,12 @@ def main() -> None:
     with top_r:
         if display_user:
             st.caption(f"Signed in as **{display_user}**")
-        st.button("Log out", width="stretch", on_click=_logout_user)
+        acct_col, out_col = st.columns(2)
+        with acct_col:
+            if display_user:
+                _render_account_popover(display_user)
+        with out_col:
+            st.button("Log out", width="stretch", on_click=_logout_user)
 
     # =========================================================================
     # SECTION 1: Upload Invoice PDF(s) (+ Source Status)
