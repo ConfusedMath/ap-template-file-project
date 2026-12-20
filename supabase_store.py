@@ -24,6 +24,7 @@ from vendor_lookup import VendorRecord, load_vendors
 
 DEFAULT_VENDORS_TABLE = "vendors"
 DEFAULT_TEMPLATES_TABLE = "ap_templates"
+DEFAULT_USERS_TABLE = "app_users"
 DEFAULT_TEMPLATE_BUCKET = "ap-templates"
 DEFAULT_TEMPLATE_STORAGE_PATH = DEFAULT_TEMPLATE_FILENAME
 
@@ -36,6 +37,7 @@ class SupabaseConfig:
     key: str
     vendors_table: str = DEFAULT_VENDORS_TABLE
     templates_table: str = DEFAULT_TEMPLATES_TABLE
+    users_table: str = DEFAULT_USERS_TABLE
     template_bucket: str = DEFAULT_TEMPLATE_BUCKET
     template_path: str = DEFAULT_TEMPLATE_STORAGE_PATH
 
@@ -80,6 +82,7 @@ def get_supabase_config() -> Optional[SupabaseConfig]:
         key=key,
         vendors_table=str(sec.get("vendors_table") or os.environ.get("SUPABASE_VENDORS_TABLE") or DEFAULT_VENDORS_TABLE).strip(),
         templates_table=str(sec.get("templates_table") or os.environ.get("SUPABASE_TEMPLATES_TABLE") or DEFAULT_TEMPLATES_TABLE).strip(),
+        users_table=str(sec.get("users_table") or os.environ.get("SUPABASE_USERS_TABLE") or DEFAULT_USERS_TABLE).strip(),
         template_bucket=str(sec.get("template_bucket") or os.environ.get("SUPABASE_TEMPLATE_BUCKET") or DEFAULT_TEMPLATE_BUCKET).strip(),
         template_path=str(sec.get("template_path") or os.environ.get("SUPABASE_TEMPLATE_PATH") or DEFAULT_TEMPLATE_STORAGE_PATH).strip(),
     )
@@ -293,3 +296,44 @@ def upload_template_to_supabase(
     }
     sb.table(cfg.templates_table).upsert(meta, on_conflict="name").execute()
     return meta
+
+
+def fetch_app_users_from_supabase(
+    config: Optional[SupabaseConfig] = None,
+    client: Any = None,
+) -> dict[str, str]:
+    """Fetch `username -> password_hash` mapping from Supabase `app_users` table."""
+    cfg = config or get_supabase_config()
+    if cfg is None:
+        return {}
+    sb = client if client is not None else create_supabase_client(cfg)
+    resp = sb.table(cfg.users_table).select("username,password_hash").execute()
+    rows = getattr(resp, "data", None) or []
+    users: dict[str, str] = {}
+    for row in rows:
+        u = str(row.get("username") or "").strip()
+        h = str(row.get("password_hash") or "").strip()
+        if u and h:
+            users[u] = h
+    return users
+
+
+def create_app_user_in_supabase(
+    username: str,
+    password_hash: str,
+    config: Optional[SupabaseConfig] = None,
+    client: Any = None,
+) -> None:
+    """Insert a new user (with salted PBKDF2-SHA256 hash) into Supabase `app_users`."""
+    cfg = config or get_supabase_config()
+    if cfg is None:
+        raise RuntimeError(
+            "Supabase is not configured — cannot create persistent accounts without [supabase] url/key."
+        )
+    sb = client if client is not None else create_supabase_client(cfg)
+    sb.table(cfg.users_table).insert(
+        {
+            "username": username.strip(),
+            "password_hash": password_hash,
+        }
+    ).execute()

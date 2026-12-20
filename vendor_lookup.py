@@ -156,6 +156,7 @@ def match_vendor(
     vendors: list[VendorRecord],
     customer_account: str = "",
     vendor_phone: str = "",
+    vendor_job_ref: str = "",
     max_candidates: int = 5,
 ) -> list[VendorMatch]:
     """Rank vendor matches from `vendors` for an extracted invoice vendor."""
@@ -166,6 +167,7 @@ def match_vendor(
     query_tokens = set(norm_query.split())
     acct_keys = _extract_account_keys(customer_account)
     query_phone = _normalize_digits(vendor_phone)
+    job_ref_clean = re.sub(r"\D", "", vendor_job_ref or "")
 
     scored: list[VendorMatch] = []
     for v in vendors:
@@ -210,15 +212,32 @@ def match_vendor(
                 break
 
         # 3. Phone number match
+        phone_matched = False
         if query_phone and len(query_phone) >= 7 and v_digits_phone:
             if query_phone == v_digits_phone or query_phone.endswith(v_digits_phone) or v_digits_phone.endswith(query_phone):
+                phone_matched = True
                 score = min(1.0, max(score, 0.80) + 0.15)
                 reasons.append("matches phone number")
+
+        # 4. Job # disambiguation (e.g. Sherwin-Williams JOB 1 vs JOB 5 vs JOB 25 vs JOB 27)
+        job_mismatch = False
+        if job_ref_clean:
+            v_job_m = re.search(r"\bjob\s*[-#]?\s*(\d+)\b", v_raw)
+            if v_job_m:
+                if v_job_m.group(1).lstrip("0") == job_ref_clean.lstrip("0"):
+                    score = min(1.0, max(score, 0.75) + 0.25)
+                    reasons.append(f"matches job #{job_ref_clean}")
+                else:
+                    job_mismatch = True
+                    score = max(0.0, score - 0.35)
+                    reasons.append(f"different job #{v_job_m.group(1)} (PDF says #{job_ref_clean})")
 
         if score < 0.45 and not acct_matched:
             continue
 
-        if score >= 0.90:
+        if job_mismatch:
+            confidence = "low"
+        elif score >= 0.90:
             confidence = "high"
         elif score >= 0.70:
             confidence = "medium"

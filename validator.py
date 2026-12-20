@@ -46,6 +46,41 @@ class ValidationResult:
     business_warnings: list[ValidationIssue] = field(default_factory=list)
     coerced_header: dict[str, Any] = field(default_factory=dict)
     coerced_lines: list[dict[str, Any]] = field(default_factory=list)
+    invoice_label: str = ""
+    start_row: int = DATA_START_ROW
+
+    @property
+    def has_blocking_issues(self) -> bool:
+        return bool(self.missing_required or self.type_mismatches)
+
+    @property
+    def has_any_warnings(self) -> bool:
+        return bool(
+            self.missing_required
+            or self.type_mismatches
+            or self.length_warnings
+            or self.business_warnings
+        )
+
+    @property
+    def total_count(self) -> int:
+        return (
+            len(self.missing_required)
+            + len(self.type_mismatches)
+            + len(self.length_warnings)
+            + len(self.business_warnings)
+        )
+
+
+@dataclass
+class BatchValidationResult:
+    """Aggregated validation results for all unique invoices inside one PDF."""
+
+    results: list[ValidationResult] = field(default_factory=list)
+    missing_required: list[ValidationIssue] = field(default_factory=list)
+    type_mismatches: list[ValidationIssue] = field(default_factory=list)
+    length_warnings: list[ValidationIssue] = field(default_factory=list)
+    business_warnings: list[ValidationIssue] = field(default_factory=list)
 
     @property
     def has_blocking_issues(self) -> bool:
@@ -284,9 +319,10 @@ def validate_invoice(
     header_data: dict[str, Any],
     line_items: Optional[list[dict[str, Any]]] = None,
     start_row: int = DATA_START_ROW,
+    invoice_label: str = "",
 ) -> ValidationResult:
     """Validate header values and line items against mapping_config.FIELD_MAPPINGS."""
-    result = ValidationResult()
+    result = ValidationResult(invoice_label=invoice_label, start_row=start_row)
     lines = line_items or []
     multi_line = str(header_data.get("multi_line") or "N").strip().upper()
 
@@ -373,3 +409,73 @@ def validate_invoice(
                 )
 
     return result
+
+
+def validate_invoice_batch(
+    invoices: list[tuple[str, dict[str, Any], list[dict[str, Any]]]],
+    start_row: int = DATA_START_ROW,
+) -> BatchValidationResult:
+    """Validate all unique invoices in a PDF document using contiguous Excel rows.
+
+    Each tuple in `invoices` is `(invoice_label, header_data, line_items)`.
+    """
+    batch = BatchValidationResult()
+    current_row = start_row
+    seen_invoice_nos: dict[str, str] = {}
+    is_multi_invoice = len(invoices) > 1
+    inv_no_map = MAPPINGS_BY_NAME["invoice_no"]
+
+    for label, header_data, line_items in invoices:
+        res = validate_invoice(
+            header_data,
+            line_items,
+            start_row=current_row,
+            invoice_label=label,
+        )
+
+        # Cross-invoice checks within the same PDF
+        inv_no_val = str(res.coerced_header.get("invoice_no") or "").strip()
+        if is_multi_invoice and not inv_no_val:
+            issue = ValidationIssue(
+                category="business",
+                cell_ref=inv_no_map.cell_ref(current_row),
+                field_name="invoice_no",
+                label=inv_no_map.label,
+                message=(
+                    f"{inv_no_map.cell_ref(current_row)} — {label} has no Invoice No. "
+                    "Verify it is a separate invoice and enter the Invoice No if applicable."
+                ),
+                current_value="",
+                expected_type="unique invoice number",
+            )
+            res.business_warnings.append(issue)
+        elif inv_no_val:
+            norm_no = inv_no_val.upper()
+            if norm_no in seen_invoice_nos:
+                issue = ValidationIssue(
+                    category="business",
+                    cell_ref=inv_no_map.cell_ref(current_row),
+                    field_name="invoice_no",
+                    label=inv_no_map.label,
+                    message=(
+                        f"{inv_no_map.cell_ref(current_row)} — Duplicate Invoice No '{inv_no_val}' "
+                        f"(also used by {seen_invoice_nos[norm_no]})."
+                    ),
+                    current_value=inv_no_val,
+                    expected_type="unique invoice number",
+                )
+                res.business_warnings.append(issue)
+            else:
+                seen_invoice_nos[norm_no] = label
+
+        batch.results.append(res)
+        batch.missing_required.extend(res.missing_required)
+        batch.type_mismatches.extend(res.type_mismatches)
+        batch.length_warnings.extend(res.length_warnings)
+        batch.business_warnings.extend(res.business_warnings)
+
+        multi_line = str(header_data.get("multi_line") or "N").strip().upper()
+        row_span = max(1, len(line_items)) if multi_line == "Y" else 1
+        current_row += row_span
+
+    return batch

@@ -35,6 +35,15 @@ on conflict (id) do nothing;
 alter table public.vendors enable row level security;
 alter table public.ap_templates enable row level security;
 
+-- 5. App login accounts (salted PBKDF2-SHA256 password hashes only)
+create table if not exists public.app_users (
+    username text primary key,
+    password_hash text not null,
+    created_at timestamptz not null default now()
+);
+
+alter table public.app_users enable row level security;
+
 -- Example read-only policies for authenticated users (uncomment if using user JWTs):
 -- create policy "Authenticated read vendors"
 --   on public.vendors for select to authenticated using (true);

@@ -126,18 +126,20 @@ def _write_cell_safe(
     report.cells_written.append(coord)
 
 
-def export_to_xlsm_bytes(
-    header_values: dict[str, Any],
-    line_items: Optional[list[dict[str, Any]]] = None,
+def export_invoices_to_xlsm_bytes(
+    invoices: list[tuple[dict[str, Any], list[dict[str, Any]]]],
     template_path: Optional[Path] = None,
     template_bytes: Optional[bytes] = None,
     start_row: int = DATA_START_ROW,
     allow_formula_overwrite: bool = False,
 ) -> tuple[bytes, ExportReport]:
-    """Populate a copy of the .xlsm template in memory and return (xlsm_bytes, ExportReport).
+    """Populate one or more unique invoices into a copy of the .xlsm template in memory.
 
-    Accepts either `template_bytes` (e.g., fetched from Supabase Storage) or
-    `template_path` (local fallback). Never modifies or overwrites any template on disk.
+    Writes contiguous rows on `Basic Invoice` starting at `start_row`:
+    - When an invoice has `multi_line == 'Y'` and non-empty `line_items`, writes one row
+      per line item with header columns repeated and `AE`/`AF`/`AI` populated.
+    - Otherwise writes a single summary row with `AE`/`AF`/`AI` left blank.
+    - Column C (`voucher_ref_id`) is always left blank per project policy.
     """
     report = ExportReport()
 
@@ -159,31 +161,34 @@ def export_to_xlsm_bytes(
 
     ws = wb[TARGET_SHEET]
 
-    multi_line = str(header_values.get("multi_line") or "N").strip().upper()
-    rows_to_write: list[dict[str, Any]] = line_items or [] if multi_line == "Y" else []
-
-    header_mappings = [m for m in FIELD_MAPPINGS if m.scope in ("header", "both")]
+    # Never populate Voucher Reference ID (column C)
+    header_mappings = [
+        m for m in FIELD_MAPPINGS if m.scope in ("header", "both") and m.field_name != "voucher_ref_id"
+    ]
     line_mappings = [m for m in FIELD_MAPPINGS if m.scope == "line_item"]
 
-    if multi_line == "Y" and rows_to_write:
-        for idx, line in enumerate(rows_to_write):
-            row_num = start_row + idx
+    current_row = start_row
+    for header_values, line_items in invoices:
+        multi_line = str(header_values.get("multi_line") or "N").strip().upper()
+        rows_to_write: list[dict[str, Any]] = line_items or [] if multi_line == "Y" else []
+
+        if multi_line == "Y" and rows_to_write:
+            for idx, line in enumerate(rows_to_write):
+                row_num = current_row + idx
+                for mapping in header_mappings:
+                    val = header_values.get(mapping.field_name)
+                    _write_cell_safe(ws, mapping, row_num, val, report, allow_formula_overwrite)
+                for mapping in line_mappings:
+                    val = line.get(mapping.field_name)
+                    _write_cell_safe(ws, mapping, row_num, val, report, allow_formula_overwrite)
+                report.rows_written += 1
+            current_row += len(rows_to_write)
+        else:
             for mapping in header_mappings:
                 val = header_values.get(mapping.field_name)
-                _write_cell_safe(ws, mapping, row_num, val, report, allow_formula_overwrite)
-            for mapping in line_mappings:
-                val = line.get(mapping.field_name)
-                _write_cell_safe(ws, mapping, row_num, val, report, allow_formula_overwrite)
+                _write_cell_safe(ws, mapping, current_row, val, report, allow_formula_overwrite)
             report.rows_written += 1
-    else:
-        # Single total row mode ('N'): write header fields only at start_row.
-        for mapping in header_mappings:
-            # Clear Voucher Reference ID in single-line mode unless user explicitly wants it
-            val = header_values.get(mapping.field_name)
-            if mapping.field_name == "voucher_ref_id" and multi_line == "N":
-                val = None
-            _write_cell_safe(ws, mapping, start_row, val, report, allow_formula_overwrite)
-        report.rows_written = 1
+            current_row += 1
 
     buffer = io.BytesIO()
     wb.save(buffer)
@@ -192,3 +197,21 @@ def export_to_xlsm_bytes(
     xlsm_bytes = buffer.getvalue()
     report.output_has_vba = has_vba_project(xlsm_bytes)
     return xlsm_bytes, report
+
+
+def export_to_xlsm_bytes(
+    header_values: dict[str, Any],
+    line_items: Optional[list[dict[str, Any]]] = None,
+    template_path: Optional[Path] = None,
+    template_bytes: Optional[bytes] = None,
+    start_row: int = DATA_START_ROW,
+    allow_formula_overwrite: bool = False,
+) -> tuple[bytes, ExportReport]:
+    """Single-invoice convenience wrapper around export_invoices_to_xlsm_bytes()."""
+    return export_invoices_to_xlsm_bytes(
+        invoices=[(header_values, line_items or [])],
+        template_path=template_path,
+        template_bytes=template_bytes,
+        start_row=start_row,
+        allow_formula_overwrite=allow_formula_overwrite,
+    )
